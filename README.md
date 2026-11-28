@@ -2,8 +2,6 @@
 
 Small CLI for ClickHouse diagnostics over the HTTP interface: health, tables, replication, merges, mutations and slow queries, in one command each. No dependencies beyond the Python standard library.
 
-> Status: early (v0.1).
-
 ## Install
 
 ```bash
@@ -37,6 +35,8 @@ Passwords are never read from the file: a `password` key is rejected. Precedence
 | password | | `CH_PASSWORD`, then `password_env`, then `password_cmd` |
 | database | | `CH_DATABASE` |
 
+`password_cmd` runs with the environment of the shell that started ch-cli. If the command needs a variable (an AWS profile for `kubectl`, a vault address), set it inside the command, e.g. `password_cmd = "AWS_PROFILE=ops kubectl ... | base64 -d"`, so it works from cron, CI and other tools as well.
+
 Credentials are sent in the `X-ClickHouse-User` / `X-ClickHouse-Key` headers, not in the URL. Every query carries `log_comment = 'ch-cli/<version>'`, so it can be found in `system.query_log`.
 
 Use a read-only user. A profile with `readonly = 2` still lets ch-cli set `log_comment`; fixed limits (`max_execution_time`, `max_result_rows`, `max_memory_usage`) are best enforced with `const` constraints, because `0` means unlimited and passes a `max` constraint.
@@ -57,11 +57,20 @@ Use a read-only user. A profile with `readonly = 2` still lets ch-cli set `log_c
 | `merges` | running merges with progress and size |
 | `slow [--since 1h] [--min-ms 1000] [-n N]` | slowest queries from `system.query_log` |
 | `backups [--actions] [-n N]` | [clickhouse-backup](https://github.com/Altinity/clickhouse-backup) backups (full/increment, age, size, base) or recent runs with status and error |
-| `sql [QUERY]` | any query; reads stdin when omitted or `-` |
+| `sql [QUERY] [--param NAME=VALUE] [--setting NAME=VALUE]` | any query; reads stdin when omitted or `-` |
 
 `disk`, `replicas`, `mutations`, `merges` and `slow` take `-c CLUSTER` to read every replica through `clusterAllReplicas` (a `host` column tells them apart). Without `-c` only the server behind the URL answers, which on a load-balanced service is a random replica, so use `-c` for `slow` and `mutations` on replicated clusters. `health` and `tables` always report the server that receives the query.
 
 `backups` reads the integration tables (`system.backup_list`, `system.backup_actions`) that clickhouse-backup creates in server mode. They proxy its REST API, so they answer only on the server running the sidecar; behind a load balancer, retry or use `--url` for that server.
+
+`sql --param` fills `{name:Type}` placeholders on the server, so values need no quoting or escaping in the shell:
+
+```bash
+ch-cli -p prod sql "SELECT count() FROM logs WHERE cluster = {c:String} AND ts > now() - INTERVAL {h:UInt32} HOUR" \
+  --param c=mongodb-prod --param h=6
+```
+
+`sql --setting` passes a ClickHouse setting for that query (`--setting max_execution_time=30`). A read-only user can only change what its profile allows.
 
 With `-H`, an empty result prints `(no rows)` on stderr; the default JSON output stays empty.
 
@@ -83,6 +92,10 @@ ch-cli --print-sql slow
 ```
 
 Output is `JSONEachRow` by default (one JSON object per line, easy to pipe into `jq`), `-H` prints a table, and `-f` takes any ClickHouse output format.
+
+The result is written as the server sent it, so binary formats work: `ch-cli -f Parquet sql "..." > out.parquet`.
+
+A query that fails after the server started sending rows (a time or memory limit reached halfway, for example) prints the server's error and exits `1`; the partial result is not printed. The same goes for a response that does not arrive within `--timeout`.
 
 Exit codes: `0` success, `1` server or connection error (message on stderr), `2` configuration or argument error.
 

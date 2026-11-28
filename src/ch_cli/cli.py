@@ -38,6 +38,20 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("profiles", help="list configured profiles")
     sql = sub.add_parser("sql", help="run a query (read from stdin when omitted or `-`)")
     sql.add_argument("query", nargs="?", default="-")
+    sql.add_argument(
+        "--param",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="value for a {NAME:Type} placeholder in the query; quoting is done by the server (repeatable)",
+    )
+    sql.add_argument(
+        "--setting",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="ClickHouse setting for this query, e.g. max_execution_time=30 (repeatable)",
+    )
 
     sub.add_parser("health", help="version, uptime, replicas, disk, mutations, merges in one row")
     p = sub.add_parser("tables", help="tables by size: rows, parts, last write, TTL")
@@ -108,6 +122,18 @@ def build_sql(args: argparse.Namespace) -> str:
     raise AssertionError(args.command)
 
 
+def pairs(items: list[str], what: str) -> dict[str, str]:
+    """`["a=1", "b=x=y"]` -> `{"a": "1", "b": "x=y"}`; names must be plain identifiers."""
+    result = {}
+    for item in items:
+        name, sep, value = item.partition("=")
+        if not sep:
+            raise ValueError(f"invalid {what} {item!r}, expected NAME=VALUE")
+        commands.ident(name)
+        result[name] = value
+    return result
+
+
 def output_format(args: argparse.Namespace) -> str:
     return args.format or (HUMAN_FORMAT if args.human else "JSONEachRow")
 
@@ -126,6 +152,8 @@ def run(args: argparse.Namespace) -> int:
 
     if args.command != "ping":
         sql = build_sql(args)
+        settings = pairs(getattr(args, "setting", []), "--setting")
+        query_params = pairs(getattr(args, "param", []), "--param")
         if args.print_sql:
             print(sql)
             return 0
@@ -136,13 +164,16 @@ def run(args: argparse.Namespace) -> int:
         return 0
     fmt = output_format(args)
     try:
-        result = client.query(sql, fmt)
+        result = client.query_bytes(sql, fmt, settings, query_params)
     except QueryError as e:
         if args.command == "backups":
             raise QueryError(f"{e}\nhint: {commands.BACKUP_HINT}", e.code) from None
         raise
     if result:
-        sys.stdout.write(result)
+        # Bytes, not text: Parquet, Native and other binary formats must reach a pipe or file unchanged.
+        sys.stdout.flush()
+        sys.stdout.buffer.write(result)
+        sys.stdout.buffer.flush()
     elif fmt.startswith("Pretty"):
         # Pretty formats print nothing for an empty result; say so on stderr, keeping stdout clean.
         print("(no rows)", file=sys.stderr)

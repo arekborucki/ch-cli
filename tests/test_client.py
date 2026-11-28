@@ -1,4 +1,5 @@
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -7,6 +8,8 @@ import pytest
 from ch_cli.cli import main
 from ch_cli.client import Client, QueryError
 from ch_cli.config import Profile
+
+BINARY = b"PAR1\x80\xff\x00"
 
 
 class FakeClickHouse(BaseHTTPRequestHandler):
@@ -22,6 +25,14 @@ class FakeClickHouse(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["Content-Length"])).decode()
         params = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(self.path).query))
         FakeClickHouse.seen.append({"body": body, "params": params, "headers": self.headers})
+        if "midstream" in body:
+            self._fail_after_rows(clean_end="clean" in body)
+            return
+        if "slow" in body:
+            time.sleep(1)
+        if "parquet" in body:
+            self._reply(200, BINARY)
+            return
         if "boom" in body:
             self.send_response(500)
             self.send_header("X-ClickHouse-Exception-Code", "62")
@@ -29,6 +40,21 @@ class FakeClickHouse(BaseHTTPRequestHandler):
             self.wfile.write(b"Code: 62. DB::Exception: Syntax error")
             return
         self._reply(200, b"" if "empty" in body else b'{"x":1}\n')
+
+    def _fail_after_rows(self, clean_end):
+        # What ClickHouse does when a query fails after the 200 status line is out: the error goes
+        # into the body between tagged markers and the chunked stream is left unterminated.
+        error = b"Code: 395. DB::Exception: limit reached. (SOME_ERROR)"
+        tail = b"__exception__\r\nTAG\r\n" + error + b"\n%d TAG\r\n__exception__\r\n" % len(error)
+        payload = b'{"x":1}\n' + tail
+        self.wfile.write(
+            b"HTTP/1.1 200 OK\r\nX-ClickHouse-Exception-Tag: TAG\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + b"%x\r\n" % len(payload)
+            + payload
+            + b"\r\n"
+            + (b"0\r\n\r\n" if clean_end else b"")
+        )
+        self.close_connection = True
 
     def _reply(self, status, payload):
         self.send_response(status)
@@ -99,3 +125,66 @@ def test_backups_error_adds_hint(server, monkeypatch, capsys):
     monkeypatch.setattr("ch_cli.commands.backups", lambda limit: "boom")
     assert main(["--url", server, "backups"]) == 1
     assert "hint: backups needs the clickhouse-backup integration tables" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("sql", ["midstream", "midstream clean"])
+def test_error_after_first_rows_is_an_error_not_a_result(server, sql):
+    with pytest.raises(QueryError) as e:
+        client(server).query(sql)
+    assert e.value.code == "395"
+    assert "limit reached" in str(e.value)
+    assert "cut off" in str(e.value)
+    assert "__exception__" not in str(e.value)
+
+
+def test_cli_cut_off_result_prints_nothing_and_exits_1(server, monkeypatch, capsys):
+    monkeypatch.setenv("CH_CLI_CONFIG", "/nonexistent")
+    assert main(["--url", server, "sql", "midstream"]) == 1
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert "limit reached" in out.err
+
+
+def test_read_timeout_is_a_query_error(server):
+    slow = Client(Profile(name="t", url=server, user="u", password=""), timeout=0.2)
+    with pytest.raises(QueryError, match="within 0.2 s"):
+        slow.query("slow")
+
+
+def test_cli_timeout_exits_1_without_traceback(server, monkeypatch, capsys):
+    monkeypatch.setenv("CH_CLI_CONFIG", "/nonexistent")
+    assert main(["--url", server, "--timeout", "0.2", "sql", "slow"]) == 1
+    assert "--timeout" in capsys.readouterr().err
+
+
+def test_cli_binary_format_is_written_unchanged(server, monkeypatch, capfdbinary):
+    monkeypatch.setenv("CH_CLI_CONFIG", "/nonexistent")
+    assert main(["--url", server, "-f", "Parquet", "sql", "parquet"]) == 0
+    assert capfdbinary.readouterr().out == BINARY
+
+
+def test_cli_params_and_settings_go_to_the_server(server, monkeypatch, capsys):
+    monkeypatch.setenv("CH_CLI_CONFIG", "/nonexistent")
+    argv = [
+        "--url",
+        server,
+        "sql",
+        "SELECT {c:String}",
+        "--param",
+        "c=it's a=b",
+        "--setting",
+        "max_execution_time=5",
+    ]
+    assert main(argv) == 0
+    params = FakeClickHouse.seen[-1]["params"]
+    assert params["param_c"] == "it's a=b"
+    assert params["max_execution_time"] == "5"
+    assert FakeClickHouse.seen[-1]["body"] == "SELECT {c:String}"
+
+
+@pytest.mark.parametrize("flag", ["--param", "--setting"])
+@pytest.mark.parametrize("value", ["novalue", "bad name=1", "a;b=1"])
+def test_cli_rejects_malformed_pairs(server, monkeypatch, capsys, flag, value):
+    monkeypatch.setenv("CH_CLI_CONFIG", "/nonexistent")
+    assert main(["--url", server, "sql", "SELECT 1", flag, value]) == 2
+    assert FakeClickHouse.seen == []
