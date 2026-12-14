@@ -16,3 +16,10 @@ url = "http://clickhouse.example.internal:8123"
 user = "readonly"
 # Any command that prints the password, e.g. from a Kubernetes Secret or a password manager.
 password_cmd = "kubectl -n clickhouse get secret clickhouse-credentials -o jsonpath='{.data.password}' | base64 -d"
+
+[profiles.tls]
+# HTTPS with a certificate signed by a private CA: ca_file is that CA (PEM).
+url = "https://clickhouse.example.internal:8443"
+user = "readonly"
+password_env = "CH_PROD_PASSWORD"
+ca_file = "~/.config/ch-cli/clickhouse-ca.crt"

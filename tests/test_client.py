@@ -1,3 +1,6 @@
+import shutil
+import ssl
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -188,3 +191,49 @@ def test_cli_rejects_malformed_pairs(server, monkeypatch, capsys, flag, value):
     monkeypatch.setenv("CH_CLI_CONFIG", "/nonexistent")
     assert main(["--url", server, "sql", "SELECT 1", flag, value]) == 2
     assert FakeClickHouse.seen == []
+
+
+@pytest.fixture
+def tls_server(tmp_path):
+    """The fake server over HTTPS, with a certificate signed by a throwaway private CA."""
+    if not shutil.which("openssl"):
+        pytest.skip("openssl not available")
+
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=test CA",
+            "-keyout", "ca.key", "-out", "ca.crt")  # fmt: skip
+    openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=server", "-keyout", "server.key",
+            "-out", "server.csr")  # fmt: skip
+    (tmp_path / "san.cnf").write_text("subjectAltName=IP:127.0.0.1\n")
+    openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
+            "-days", "1", "-extfile", "san.cnf", "-out", "server.crt")  # fmt: skip
+
+    FakeClickHouse.seen = []
+    httpd = HTTPServer(("127.0.0.1", 0), FakeClickHouse)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(tmp_path / "server.crt", tmp_path / "server.key")
+    httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"https://127.0.0.1:{httpd.server_port}", str(tmp_path / "ca.crt")
+    httpd.shutdown()
+
+
+def test_https_with_private_ca(tls_server):
+    url, ca = tls_server
+    profile = Profile(name="t", url=url, user="u", password="pw", ca_file=ca)
+    assert Client(profile, timeout=5).ping() == "Ok."
+
+
+def test_https_private_ca_without_ca_file_fails_with_hint(tls_server):
+    url, _ = tls_server
+    with pytest.raises(QueryError, match="(?s)certificate verify failed.*hint: .*ca_file"):
+        Client(Profile(name="t", url=url, user="u", password="pw"), timeout=5).ping()
+
+
+def test_cli_ca_file_flag(tls_server, monkeypatch, capsys):
+    url, ca = tls_server
+    monkeypatch.setenv("CH_CLI_CONFIG", "/nonexistent")
+    assert main(["--url", url, "--ca-file", ca, "ping"]) == 0
+    assert capsys.readouterr().out == "Ok.\n"

@@ -34,8 +34,19 @@ Passwords are never read from the file: a `password` key is rejected. Precedence
 | user | `--user` | `CH_USER` |
 | password | | `CH_PASSWORD`, then `password_env`, then `password_cmd` |
 | database | | `CH_DATABASE` |
+| CA bundle | `--ca-file` | `CH_CA_FILE` |
 
 `password_cmd` runs with the environment of the shell that started ch-cli. If the command needs a variable (an AWS profile for `kubectl`, a vault address), set it inside the command, e.g. `password_cmd = "AWS_PROFILE=ops kubectl ... | base64 -d"`, so it works from cron, CI and other tools as well.
+
+For an `https://` URL the server certificate is verified against the system trust store. When it is signed by a private CA, point `ca_file` in the profile (or `--ca-file` / `CH_CA_FILE`) at that CA's PEM file; `~` is expanded, and then only that file is trusted for the profile. There is no option to turn verification off.
+
+```toml
+[profiles.tls]
+url = "https://clickhouse.example.internal:8443"
+user = "readonly"
+password_env = "CH_PROD_PASSWORD"
+ca_file = "~/.config/ch-cli/clickhouse-ca.crt"
+```
 
 Credentials are sent in the `X-ClickHouse-User` / `X-ClickHouse-Key` headers, not in the URL. Every query carries `log_comment = 'ch-cli/<version>'`, so it can be found in `system.query_log`.
 

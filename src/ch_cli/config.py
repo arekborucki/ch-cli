@@ -21,6 +21,7 @@ class Profile:
     user: str
     password: str
     database: str | None = None
+    ca_file: str | None = None
 
 
 def config_path() -> Path:
@@ -66,11 +67,22 @@ def _password(name: str, section: dict) -> str:
     return ""
 
 
+def _ca_file(name: str, value: str | None) -> str | None:
+    # A CA bundle (PEM) for https:// servers whose certificate is signed by a private CA.
+    if not value:
+        return None
+    path = Path(value).expanduser()
+    if not path.is_file():
+        raise ConfigError(f"profile {name!r}: ca_file {str(path)!r} does not exist")
+    return str(path)
+
+
 def resolve_profile(
     config: dict,
     name: str | None = None,
     url: str | None = None,
     user: str | None = None,
+    ca_file: str | None = None,
 ) -> Profile:
     profiles = config.get("profiles", {})
     name = name or os.environ.get("CH_PROFILE") or config.get("default")
@@ -86,4 +98,5 @@ def resolve_profile(
         user=user,
         password=_password(name or "-", section),
         database=os.environ.get("CH_DATABASE") or section.get("database"),
+        ca_file=_ca_file(name or "-", ca_file or os.environ.get("CH_CA_FILE") or section.get("ca_file")),
     )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import re
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -45,6 +46,8 @@ class Client:
     def __init__(self, profile: Profile, timeout: float = 130.0):
         self.profile = profile
         self.timeout = timeout
+        # With ca_file only that bundle is trusted, not the system store; without it urllib's default applies.
+        self._tls = ssl.create_default_context(cafile=profile.ca_file) if profile.ca_file else None
 
     def request(self, path: str, body: bytes | None = None, params: dict | None = None) -> bytes:
         query = urllib.parse.urlencode(params or {})
@@ -57,7 +60,7 @@ class Client:
         req.add_header("User-Agent", f"ch-cli/{__version__}")
         timed_out = QueryError(f"no answer from {self.profile.url} within {self.timeout:g} s (see --timeout)")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=self._tls) as resp:
                 tag = resp.headers.get("X-ClickHouse-Exception-Tag")
                 try:
                     data = resp.read()
@@ -74,7 +77,10 @@ class Client:
         except urllib.error.URLError as e:
             if isinstance(e.reason, TimeoutError):
                 raise timed_out from None
-            raise QueryError(f"cannot reach {self.profile.url}: {e.reason}") from None
+            hint = ""
+            if isinstance(e.reason, ssl.SSLCertVerificationError) and not self.profile.ca_file:
+                hint = "\nhint: for a certificate signed by a private CA set ca_file, CH_CA_FILE or --ca-file"
+            raise QueryError(f"cannot reach {self.profile.url}: {e.reason}{hint}") from None
         except TimeoutError:
             raise timed_out from None
         except (http.client.HTTPException, ConnectionError) as e:
