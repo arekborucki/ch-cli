@@ -21,6 +21,9 @@ def build_parser() -> argparse.ArgumentParser:
         "-p", "--profile", help="profile from the config file (default: CH_PROFILE or `default`)"
     )
     parser.add_argument("--url", help="server URL, e.g. http://localhost:8123 (overrides the profile)")
+    parser.add_argument(
+        "--ca-file", help="CA bundle (PEM) to verify an https:// server (overrides the profile)"
+    )
     parser.add_argument("--user", help="user name (overrides the profile)")
     parser.add_argument("-H", "--human", action="store_true", help="human-readable table output")
     parser.add_argument("-f", "--format", help="any ClickHouse output format (overrides -H)")
@@ -158,7 +161,9 @@ def run(args: argparse.Namespace) -> int:
             print(sql)
             return 0
 
-    client = Client(resolve_profile(config, args.profile, args.url, args.user), timeout=args.timeout)
+    client = Client(
+        resolve_profile(config, args.profile, args.url, args.user, args.ca_file), timeout=args.timeout
+    )
     if args.command == "ping":
         print(client.ping())
         return 0
